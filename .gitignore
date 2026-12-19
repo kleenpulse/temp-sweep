@@ -1,2 +1,4 @@
 dist/
 node_modules/
+/brag-output*/
+.impeccable/
