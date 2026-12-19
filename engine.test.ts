@@ -1,6 +1,6 @@
 // End-to-end tests: build the real exe, point it at a throwaway folder, check the disk afterwards.
 // The exe's --now flag pins its clock, so "three days old" needs no waiting.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -32,11 +32,15 @@ type Report = {
   items: { name: string; category: string; verdict: string; bytes: number; files: number }[];
 };
 
+// On a machine that has not run them yet (a fresh CI runner), the C# compiler and the exe each
+// take several seconds to start. Bun's default limit of 5 seconds is too short for that.
+setDefaultTimeout(30_000);
+
 beforeAll(() => {
   const build = Bun.spawnSync(["bun", join(import.meta.dir, "build.ts")], { stdout: "pipe", stderr: "pipe" });
   if (build.exitCode !== 0) throw new Error(`build failed:\n${build.stdout}\n${build.stderr}`);
   work = mkdtempSync(join(tmpdir(), "tempsweep-test-"));
-});
+}, 120_000);
 
 afterAll(() => {
   if (work) rmSync(work, { recursive: true, force: true });
