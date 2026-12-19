@@ -1,5 +1,7 @@
 # TempSweep
 
+[![CI](https://github.com/kleenpulse/temp-sweep/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kleenpulse/temp-sweep/actions/workflows/ci.yml)
+
 A small native Windows app that cleans stale files out of the Temp folder with one click.
 
 ![The TempSweep window: four groups of stale files with their sizes, a keep window of 24 hours, and a Clean button](docs/screenshot.png)
@@ -86,6 +88,9 @@ bun run build    # writes dist\TempSweep.exe
 bun test         # builds, then runs the exe against throwaway folders and checks the disk
 ```
 
+The same `bun test` runs on GitHub Actions, on a Windows runner, for every push to `main` and every
+pull request.
+
 Bun is the build and test runner. The app is C# WinForms on .NET Framework 4.8 because Bun has no
 native window toolkit, and this keeps the exe at about 80 KB with nothing to install.
 
@@ -99,6 +104,7 @@ app\TempSweep.ico  the icon, embedded in the exe
 icon.ts            draws the icon (bun run icon); only needed to change it
 build.ts           build script
 engine.test.ts     end-to-end tests
+.github\workflows  CI: runs bun test on Windows
 ```
 
 ## Contributing
