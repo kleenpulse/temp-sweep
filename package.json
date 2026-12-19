@@ -1,0 +1,27 @@
+{
+  "name": "temp-sweep",
+  "version": "1.0.0",
+  "private": true,
+  "description": "One-click cleanup of stale files in the Windows Temp folder",
+  "license": "MIT",
+  "homepage": "https://github.com/kleenpulse/temp-sweep#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kleenpulse/temp-sweep.git"
+  },
+  "bugs": "https://github.com/kleenpulse/temp-sweep/issues",
+  "keywords": [
+    "windows",
+    "temp-files",
+    "disk-cleanup",
+    "disk-space",
+    "developer-tools",
+    "winforms"
+  ],
+  "scripts": {
+    "build": "bun build.ts",
+    "icon": "bun icon.ts",
+    "test": "bun test",
+    "start": "bun build.ts && dist/TempSweep.exe"
+  }
+}
