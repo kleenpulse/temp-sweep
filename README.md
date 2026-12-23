@@ -2,22 +2,23 @@
 
 [![CI](https://github.com/kleenpulse/temp-sweep/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kleenpulse/temp-sweep/actions/workflows/ci.yml)
 
-A small native Windows app that cleans stale files out of the Temp folder with one click.
+A small native Windows app that finds what is filling your C: drive, works out what is safe to clear,
+and clears it with one click.
 
-![The TempSweep window: four groups of stale files with their sizes, a keep window of 24 hours, and a Clean button](docs/screenshot.png)
+![The TempSweep window: a rail with the kinds of space on the left, what is ready to clear in the middle, and a bar at the foot that shows the drive before and after next to a Clean button](docs/screenshot.png)
 
-*The window after a scan. This screenshot was taken on a sample folder, not a real Temp folder.*
+*The window after a look at a made-up profile. The sizes are not from a real PC.*
 
-Developer tools leave a lot behind in `%TEMP%`: Claude Code session scratch folders, the Cursor
-sandbox cache, Playwright and Puppeteer browser profiles, test fixtures, compile caches. On the
-machine this was written for, that had grown to 24 GB. TempSweep finds what is stale, shows it, and
-removes it. It keeps anything touched recently, and any folder holding git commits that exist
-nowhere else.
+Developer tools hide their caches in places nobody opens: Bun, uv, npm, Go, Playwright, editors,
+the graphics driver. On the PC this was written for, the Temp folder alone had grown to 24 GB, and
+the caches outside it later held about 50 GB. TempSweep knows where these are. For each one it
+checks whether a program is using it, whether projects depend on it, and whether it holds work that
+exists nowhere else. Then it gives a verdict in plain words.
 
 ## Install
 
 Download `TempSweep.exe` from the [latest release](https://github.com/kleenpulse/temp-sweep/releases/latest)
-and run it. There is no installer. The exe is about 80 KB and needs nothing else.
+and run it. There is no installer. The exe is about 330 KB and needs nothing else.
 
 - It needs Windows 10 (version 1903 or newer) or Windows 11. Both come with .NET Framework 4.8,
   which is all the app uses.
@@ -27,24 +28,47 @@ and run it. There is no installer. The exe is about 80 KB and needs nothing else
 
 ## Use
 
-Open `TempSweep.exe`. It scans the Temp folder (a second or two when Temp is small, longer when it
-holds many files), shows what can go, and waits. Click **Clean**.
+Open `TempSweep.exe`. It looks at the drive, which takes a few seconds (longer when the caches are
+large), and waits. Click **Clean**.
 
-- Untick a row to leave that group alone.
-- **Keep anything touched in the last** sets the keep window: 1 hour, 6 hours, 24 hours (default),
+- Every row has a verdict. Rows that are safe start ticked. Rows that cost you something start
+  unticked. Rows that are in use, or that would break a project, have no tick box.
+- Click a row to see why it got that verdict, where it is on disk, and what is in it.
+- The bar at the foot is the whole drive. Tall bars are used and low ones are free. The amber ones
+  are what the ticked rows would give back.
+- The app remembers which rows you tick and untick.
+- **Big Folders** measures the largest folders on the drive, including ones the app does not know,
+  and shows how much they grew since the last time. It is only a report.
+- **Keep the last**, on the Temp card, sets the keep window: 1 hour, 6 hours, 24 hours (default),
   3 days or 7 days.
 - While it deletes, the button turns into **Stop**.
+- It follows the dark or light mode of Windows until you pick one. `F5` looks again, `[` folds the
+  rail, and `Esc` closes an open row.
 
 Deleted files do not go to the Recycle Bin. The space comes back straight away.
 
 ## What it removes, and what it never touches
+
+In the Temp folder:
 
 | Group | Rule |
 | --- | --- |
 | Claude session scratch folders (`claude\s\*`) | removed when older than the keep window |
 | `cursor-sandbox-cache`, `node-compile-cache`, `jest`, `pytest-of-*` | always removed, unless written to in the last 10 minutes |
 | Other tool caches (`bunx-*`, `vscode-*`, ...) and browser automation profiles | removed when older than the keep window |
+| Folders with edited source files, and patch files | kept, in their own unticked row |
 | Everything else at the top of Temp | removed when older than the keep window |
+
+Outside the Temp folder:
+
+| Row | Starts |
+| --- | --- |
+| Packages of Bun, uv, npm, pnpm, Yarn, pip, Go, Cargo and Gradle; downloads of Electron and node-gyp | ticked |
+| Graphics shader caches, Spotify streaming cache, editor installers and crash reports, browser web caches, crash dumps | ticked |
+| Old Playwright browsers (the newest of each stays), Hugging Face models | unticked |
+| Turn off hibernation (Windows asks for permission first) | unticked |
+| Any cache on another drive | unticked |
+| Windows page file, Claude session history, Spotify downloads | shown, never touched |
 
 Safety rules, each covered by a test:
 
@@ -56,14 +80,27 @@ Safety rules, each covered by a test:
 - **A folder holding git commits that are on no remote is kept** and listed. This is checked by
   reading the ref files; git itself is never run, so nothing inside a temp repository is executed.
 - **In `claude\` only `s\*` is touched.** Live session state next to it is left alone.
+- **A folder that a running program mentions** in its path or command line is kept. So is a cache
+  whose tool holds its lock, or that something wrote to in the last 10 minutes.
+- **A folder is renamed before it is deleted.** Windows refuses that while a program has a file
+  inside it open, so a folder in use stays whole instead of being half deleted.
+- **A package store that projects link into is refused.** pnpm and Bun can keep one shared store and
+  link `node_modules` to it. Clearing it would break projects that work today.
+- **A folder named in a setting has to look like that cache.** If a setting points at your documents
+  by mistake, the row says "Not recognised" and nothing is deleted.
+- **Source files edited in Temp are kept.** A file counts as edited when it was saved more than five
+  minutes after it was created. `node_modules`, `dist` and similar folders are ignored.
+- **Claude's own folders in your profile (`.claude*`) cannot be cleaned at all.**
 
-Two more rules, not covered by a test:
+Two more, not covered by a test:
 
-- Files that are in use are skipped and counted.
-- If the scan on screen is more than two minutes old, it is repeated before anything is deleted.
+- If the look on screen is more than two minutes old, Temp is scanned again before anything is
+  deleted.
+- Running programs are always checked again right before a delete.
 
-Known limit: uncommitted edits in a git clone are not detected. Only commits are. The keep window
-covers recent edits, because editing a file makes its folder recent.
+Known limits: a program that uses a folder without naming it on its command line is only noticed when
+the rename fails. Uncommitted edits made within five minutes of creating a file look like a plain
+copy, and only the keep window protects them.
 
 ## Command line
 
@@ -71,11 +108,14 @@ With `--scan` or `--clean` the exe runs without a window and writes a JSON repor
 this.
 
 ```
-TempSweep.exe --scan  --report out.json
-TempSweep.exe --clean --keep-hours 24 --report out.json
+TempSweep.exe --scan  --report out.json                    # the Temp folder
+TempSweep.exe --scan  --all --report out.json              # and every known cache
+TempSweep.exe --clean --all --only uv,npm --report out.json
 ```
 
-`--root DIR` points it at another folder and `--now ISO-TIME` pins its clock. Both exist for the
+`--clean` clears the rows that start ticked, or exactly the ones in `--only`. It never changes
+hibernation. `--keep-hours N` sets the keep window. `--root DIR` points it at another Temp folder,
+`--home DIR` at another user profile, and `--now ISO-TIME` pins its clock. These three exist for the
 tests.
 
 ## Build and test
@@ -91,16 +131,27 @@ bun test         # builds, then runs the exe against throwaway folders and check
 The same `bun test` runs on GitHub Actions, on a Windows runner, for every push to `main` and every
 pull request.
 
-Bun is the build and test runner. The app is C# WinForms on .NET Framework 4.8 because Bun has no
-native window toolkit, and this keeps the exe at about 80 KB with nothing to install.
+Bun is the build and test runner. The app is C# and WPF on .NET Framework 4.8 because Bun has no
+native window toolkit, and this keeps the exe at about 330 KB with nothing to install. The tests run
+the exe without its window, so look at the window yourself after a change to it.
 
 ## Layout
 
 ```
-app\Engine.cs      scan and delete rules, no UI
-app\MainForm.cs    the window
+app\Catalog.cs     the known caches: where they are, what clearing costs
+app\Brain.cs       judges every row, cleans the ticked ones, writes the report
+app\Engine.cs      scan and delete rules for one folder
+app\Running.cs     which running program uses which folder
+app\Memory.cs      your ticks, past sizes and theme (%LOCALAPPDATA%\TempSweep\memory.txt)
+app\MainWindow.cs  the window: its screens, rows and buttons
+app\Shell.xaml     the frame of the window: rail, page and bar
+app\Look.xaml      type, buttons and scrolling
+app\Look.cs        colours of both themes, icons and motion
+app\DriveStrip.cs  the drive as a row of bars
 app\Program.cs     entry point and command line
+app\app.manifest   tells Windows the app handles every screen scale
 app\TempSweep.ico  the icon, embedded in the exe
+app\fonts          the fonts, embedded in the exe, and the script that cut them
 icon.ts            draws the icon (bun run icon); only needed to change it
 build.ts           build script
 engine.test.ts     end-to-end tests
@@ -110,9 +161,10 @@ engine.test.ts     end-to-end tests
 ## Contributing
 
 Issues and pull requests are welcome. A change to what gets deleted needs a test in
-`engine.test.ts` that checks the disk afterwards. If a tool you use leaves a cache in Temp that
-should have its own rule, open an issue with the folder name pattern.
+`engine.test.ts` that checks the disk afterwards. A new cache is one entry in
+`app\Catalog.cs`: where it is, what clearing it costs, and how to recognise it.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The fonts and icons inside the exe have their own licences: see
+[THIRD-PARTY.md](THIRD-PARTY.md).
