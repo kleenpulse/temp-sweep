@@ -5,12 +5,35 @@ using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace TempSweep
 {
     public enum Category { ClaudeScratch = 0, ToolCaches = 1, BrowserProfiles = 2, OtherStale = 3 }
 
-    public enum Verdict { Delete = 0, KeptRecent = 1, KeptGitWork = 2 }
+    public enum Verdict { Delete = 0, KeptRecent = 1, KeptGitWork = 2, KeptInUse = 3, KeptEditedWork = 4 }
+
+    /// <summary>Live counters shared by every engine of one run. The window reads them on a timer.</summary>
+    public sealed class Progress
+    {
+        public volatile string Current = "";
+        public volatile int Phase;            // 0 idle, 1 looking, 2 deleting
+        public volatile bool CancelRequested;
+        public int Done;
+        public int Total;
+        public long BytesDone;
+        public long PlannedBytes;
+
+        public void Start(int phase)
+        {
+            Interlocked.Exchange(ref Done, 0);
+            Interlocked.Exchange(ref Total, 0);
+            Interlocked.Exchange(ref BytesDone, 0);
+            Interlocked.Exchange(ref PlannedBytes, 0);
+            Current = "";
+            Phase = phase;
+        }
+    }
 
     public sealed class Item
     {
@@ -22,6 +45,8 @@ namespace TempSweep
         public DateTime Newest;
         public Category Category;
         public Verdict Verdict;
+        public string Reason = "";       // who uses it, or which file was edited
+        public bool Approved;            // edited work the user ticked on purpose
     }
 
     public sealed class ScanResult
@@ -61,6 +86,19 @@ namespace TempSweep
             }
             return list;
         }
+
+        /// <summary>Folders with edited source files. Only called when the user ticked that row.</summary>
+        public List<Item> ApproveEditedWork()
+        {
+            List<Item> list = new List<Item>();
+            foreach (Item it in Items)
+            {
+                if (it.Verdict != Verdict.KeptEditedWork) continue;
+                it.Approved = true;
+                list.Add(it);
+            }
+            return list;
+        }
     }
 
     public sealed class CleanResult
@@ -72,15 +110,35 @@ namespace TempSweep
     }
 
     /// <summary>
-    /// Scans a temp folder and deletes what is stale. It never follows a junction or
-    /// symlink, never touches a path outside its root, and keeps anything touched
-    /// inside the keep window or holding git commits that exist on no remote.
+    /// Scans a folder and deletes what is stale. It never follows a junction or symlink
+    /// and never touches a path outside its root. In a temp folder it keeps anything
+    /// touched inside the keep window, used by a running program, holding git commits
+    /// that exist on no remote, or holding source files somebody edited there.
     /// </summary>
     public sealed class Engine
     {
         // A cache on the always-delete list is still left alone when something wrote to it this recently.
         public const int InUseMinutes = 10;
         const int GitSearchDepth = 6;
+
+        // A file saved this long after it was created was edited in place, not just copied or unpacked.
+        const int EditedAfterMinutes = 5;
+
+        // Suffix of a folder that was moved out of the way and is being deleted.
+        public const string AsideSuffix = ".sweeping";
+
+        const int DeleteThreads = 4;
+
+        static readonly HashSet<string> SourceExtensions = new HashSet<string>(
+            (".ts .tsx .js .jsx .mjs .cjs .py .cs .go .rs .java .kt .swift .c .h .cc .cpp .hpp .css .scss " +
+             ".html .vue .svelte .sql .sh .ps1 .md .mdx .ipynb .patch .diff").Split(' '),
+            StringComparer.OrdinalIgnoreCase);
+
+        // Tools write in these folders, people do not.
+        static readonly HashSet<string> GeneratedFolders = new HashSet<string>(
+            new string[] { "node_modules", ".git", ".next", ".turbo", ".cache", "dist", "build", "out", "target",
+                           "coverage", ".venv", "venv", "site-packages", "__pycache__", "vendor" },
+            StringComparer.OrdinalIgnoreCase);
 
         static readonly Regex ForcedCaches = new Regex(
             @"^(cursor-sandbox-cache|node-compile-cache|jest|jest_[0-9a-z]+|pytest-of-.+)$",
@@ -90,6 +148,9 @@ namespace TempSweep
             @"^(bunx-|bun-|uv-|pip-|npm-|yarn-|pnpm-|v8-compile-cache|go-build|gocache|vscode-|pyright-|shadcn-|gkinstall|node-gyp)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        // Bun puts this folder on the PATH of every script it runs, so it is in use without looking like it.
+        static readonly Regex NeverStale = new Regex(@"^bun-node-", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         static readonly Regex BrowserNames = new Regex(
             @"^(playwright|puppeteer|HeadlessChrome|HeadlessEdge|scoped_dir|cdp-|chrome_|chromium_|edge_|msedge)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -97,20 +158,17 @@ namespace TempSweep
         readonly string root;
         readonly string longRoot;
 
-        // Live counters, read by the UI on a timer.
-        public volatile string Current = "";
-        public volatile int Phase;            // 0 idle, 1 scanning, 2 deleting
-        public volatile bool CancelRequested;
-        public int Done;
-        public int Total;
-        public long BytesDone;
-        public long PlannedBytes;
+        readonly Progress progress;
+        readonly bool measureOnly;
 
         // Test hook: pins the clock so age rules can be checked without waiting.
         public DateTime? FixedNowUtc;
 
-        public Engine(string rootPath)
+        public Engine(string rootPath) : this(rootPath, new Progress()) { }
+
+        public Engine(string rootPath, Progress progress)
         {
+            this.progress = progress;
             if (string.IsNullOrWhiteSpace(rootPath)) throw new ArgumentException("No folder given.");
             string full = Path.GetFullPath(rootPath).TrimEnd('\\');
             if (full.StartsWith("\\\\", StringComparison.Ordinal))
@@ -120,10 +178,26 @@ namespace TempSweep
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
             if (string.Equals(full, profile, StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Refusing to clean the user profile folder.");
+            if (full.StartsWith(profile + "\\.claude", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Refusing to clean Claude's own folder: " + full);
             if (!Directory.Exists(full))
                 throw new ArgumentException("Folder not found: " + full);
             root = full;
             longRoot = "\\\\?\\" + full + "\\";
+        }
+
+        // Measures a folder this app must never clean. Every delete goes through Guard, which refuses here.
+        Engine(string folder, Progress progress, bool measureOnly)
+        {
+            this.progress = progress;
+            this.measureOnly = measureOnly;
+            root = Path.GetFullPath(folder).TrimEnd('\\');
+            longRoot = "\\\\?\\" + root + "\\";
+        }
+
+        public static Item MeasureOnly(string folder, Progress progress)
+        {
+            return new Engine(folder, progress, true).MeasureContents(null);
         }
 
         public string Root { get { return root; } }
@@ -132,50 +206,77 @@ namespace TempSweep
 
         // ---------------------------------------------------------------- scan
 
-        public ScanResult Scan(int keepHours)
+        public ScanResult Scan(int keepHours, Running running)
         {
-            Phase = 1;
-            Interlocked.Exchange(ref Done, 0);
-            Interlocked.Exchange(ref Total, 0);
-            Current = "";
-            try
-            {
-                ScanResult result = new ScanResult();
-                List<Item> pending = new List<Item>();
+            Dictionary<string, string> users = running.UsersUnder(root);
+            Dictionary<string, string> scratchUsers = running.UsersUnder(root + "\\claude\\s");
+            ScanResult result = new ScanResult();
+            List<Item> pending = new List<Item>();
 
-                foreach (FileSystemInfo e in SafeList(new DirectoryInfo(longRoot)))
-                {
-                    // Claude Code keeps live session state in claude\. Only the per-session
-                    // scratch folders under claude\s are candidates; the rest is left alone.
-                    if (IsDir(e) && !IsLink(e) && string.Equals(e.Name, "claude", StringComparison.OrdinalIgnoreCase))
-                    {
-                        DirectoryInfo scratch = new DirectoryInfo(e.FullName + "\\s");
-                        if (scratch.Exists && !IsLink(scratch))
-                            foreach (FileSystemInfo child in SafeList(scratch))
-                                pending.Add(MakeItem(child, Category.ClaudeScratch));
-                        continue;
-                    }
-                    pending.Add(MakeItem(e, Classify(e.Name)));
-                }
-
-                Interlocked.Exchange(ref Total, pending.Count);
-                foreach (Item it in pending)
-                {
-                    if (CancelRequested) break;
-                    Current = it.Name;
-                    List<string> gitDirs = new List<string>();
-                    Measure(it, gitDirs);
-                    it.Verdict = Decide(it, gitDirs, keepHours);
-                    result.Items.Add(it);
-                    Interlocked.Increment(ref Done);
-                }
-                result.TakenUtc = DateTime.UtcNow;
-                return result;
-            }
-            finally
+            foreach (FileSystemInfo e in SafeList(new DirectoryInfo(longRoot)))
             {
-                Phase = 0;
+                // Claude Code keeps live session state in claude\. Only the per-session
+                // scratch folders under claude\s are candidates; the rest is left alone.
+                if (IsDir(e) && !IsLink(e) && string.Equals(e.Name, "claude", StringComparison.OrdinalIgnoreCase))
+                {
+                    DirectoryInfo scratch = new DirectoryInfo(e.FullName + "\\s");
+                    if (scratch.Exists && !IsLink(scratch))
+                        foreach (FileSystemInfo child in SafeList(scratch))
+                            pending.Add(MakeItem(child, Category.ClaudeScratch));
+                    continue;
+                }
+                if (NeverStale.IsMatch(e.Name)) continue;
+                pending.Add(MakeItem(e, Classify(e.Name)));
             }
+
+            Interlocked.Add(ref progress.Total, pending.Count);
+            foreach (Item it in pending)
+            {
+                if (progress.CancelRequested) break;
+                progress.Current = it.Name;
+                List<string> gitDirs = new List<string>();
+                string edited;
+                Measure(it, gitDirs, out edited);
+
+                string user;
+                Dictionary<string, string> who = it.Category == Category.ClaudeScratch ? scratchUsers : users;
+                who.TryGetValue(Path.GetFileName(it.Name).ToLowerInvariant(), out user);
+
+                it.Verdict = Decide(it, gitDirs, keepHours, user, edited);
+                if (it.Verdict == Verdict.KeptInUse) it.Reason = user;
+                if (it.Verdict == Verdict.KeptEditedWork) it.Reason = edited;
+                result.Items.Add(it);
+                Interlocked.Increment(ref progress.Done);
+            }
+            result.TakenUtc = DateTime.UtcNow;
+            return result;
+        }
+
+        /// <summary>Size, file count and newest write of everything in the root except the names in keep.</summary>
+        public Item MeasureContents(Regex keep)
+        {
+            Item sum = new Item();
+            sum.FullPath = root;
+            sum.IsDirectory = true;
+            foreach (FileSystemInfo e in SafeList(new DirectoryInfo(longRoot)))
+            {
+                if (progress.CancelRequested) break;
+                if (keep != null && keep.IsMatch(e.Name)) continue;
+                Item child = MakeItem(e, Category.ToolCaches);
+                string edited;
+                Measure(child, new List<string>(), out edited);
+                sum.Bytes += child.Bytes;
+                sum.Files += child.Files;
+                sum.Newest = Later(sum.Newest, child.Newest);
+            }
+            return sum;
+        }
+
+        public List<string> TopNames()
+        {
+            List<string> names = new List<string>();
+            foreach (FileSystemInfo e in SafeList(new DirectoryInfo(longRoot))) names.Add(e.Name);
+            return names;
         }
 
         Item MakeItem(FileSystemInfo e, Category category)
@@ -195,15 +296,17 @@ namespace TempSweep
             return Category.OtherStale;
         }
 
-        Verdict Decide(Item it, List<string> gitDirs, int keepHours)
+        Verdict Decide(Item it, List<string> gitDirs, int keepHours, string user, string edited)
         {
             DateTime now = Now;
             bool forced = it.Category == Category.ToolCaches && ForcedCaches.IsMatch(it.Name);
             if (forced)
                 return it.Newest > now.AddMinutes(-InUseMinutes) ? Verdict.KeptRecent : Verdict.Delete;
+            if (user != null) return Verdict.KeptInUse;
             if (keepHours > 0 && it.Newest > now.AddHours(-keepHours)) return Verdict.KeptRecent;
             foreach (string gitDir in gitDirs)
                 if (HasLocalGitWork(gitDir)) return Verdict.KeptGitWork;
+            if (it.Category == Category.OtherStale && edited != null) return Verdict.KeptEditedWork;
             return Verdict.Delete;
         }
 
@@ -212,10 +315,22 @@ namespace TempSweep
             public DirectoryInfo Dir;
             public int Depth;
             public bool UnderNodeModules;
+            public bool Generated;
         }
 
-        void Measure(Item item, List<string> gitDirs)
+        // A patch is somebody's work however old it is. Other source files count once they were edited in place.
+        static bool LooksEdited(FileInfo fi)
         {
+            string ext = fi.Extension;
+            if (!SourceExtensions.Contains(ext)) return false;
+            if (string.Equals(ext, ".patch", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(ext, ".diff", StringComparison.OrdinalIgnoreCase)) return true;
+            return fi.LastWriteTimeUtc > fi.CreationTimeUtc.AddMinutes(EditedAfterMinutes);
+        }
+
+        void Measure(Item item, List<string> gitDirs, out string edited)
+        {
+            edited = null;
             string longPath = "\\\\?\\" + item.FullPath;
             long bytes = 0;
             int files = 0;
@@ -229,6 +344,7 @@ namespace TempSweep
                     newest = Later(Later(newest, fi.LastWriteTimeUtc), fi.CreationTimeUtc);
                     if (!IsLink(fi)) bytes = fi.Length;
                     files = 1;
+                    if (LooksEdited(fi)) edited = fi.Name;
                 }
                 catch { }
             }
@@ -245,7 +361,7 @@ namespace TempSweep
                     stack.Push(first);
                     while (stack.Count > 0)
                     {
-                        if (CancelRequested) break;
+                        if (progress.CancelRequested) break;
                         Frame f = stack.Pop();
                         foreach (FileSystemInfo e in SafeList(f.Dir))
                         {
@@ -260,6 +376,7 @@ namespace TempSweep
                                 next.Depth = f.Depth + 1;
                                 next.UnderNodeModules = f.UnderNodeModules ||
                                     string.Equals(e.Name, "node_modules", StringComparison.OrdinalIgnoreCase);
+                                next.Generated = f.Generated || GeneratedFolders.Contains(e.Name);
                                 stack.Push(next);
                             }
                             else if (!isDir)
@@ -270,6 +387,8 @@ namespace TempSweep
                                     if (!isLink) bytes += fi.Length;
                                     files++;
                                     newest = Later(Later(newest, fi.LastWriteTimeUtc), fi.CreationTimeUtc);
+                                    if (edited == null && !f.Generated && LooksEdited(fi))
+                                        edited = fi.FullName.Substring(longPath.Length + 1);
                                 }
                                 catch { }
                             }
@@ -296,7 +415,7 @@ namespace TempSweep
         /// True when the repository holds commits that are on no remote. It only reads
         /// ref files and never runs git, so nothing in the repository gets executed.
         /// It errs on the side of keeping: anything it cannot read counts as work.
-        /// Uncommitted edits are not detected; the keep window covers recent ones.
+        /// Uncommitted edits are caught by the edited-files rule instead.
         /// </summary>
         static bool HasLocalGitWork(string gitDir)
         {
@@ -369,74 +488,116 @@ namespace TempSweep
 
         // --------------------------------------------------------------- clean
 
+        public static long Planned(IList<Item> items)
+        {
+            long planned = 0;
+            foreach (Item it in items) planned += it.Bytes;
+            return planned;
+        }
+
+        /// <summary>
+        /// Deletes scanned items. A folder is renamed first: Windows refuses that while any
+        /// program has something inside it open, so a folder in use stays whole instead of
+        /// being half deleted. Known caches skip this step and only lose what is not in use.
+        /// </summary>
         public CleanResult Clean(IList<Item> items)
         {
-            Phase = 2;
-            Interlocked.Exchange(ref Done, 0);
-            Interlocked.Exchange(ref BytesDone, 0);
-            Current = "";
-            try
+            CleanResult result = new CleanResult();
+            long before = Interlocked.Read(ref progress.BytesDone);
+            foreach (Item it in items)
             {
-                long planned = 0;
-                int count = 0;
-                foreach (Item it in items)
+                if (it.Verdict != Verdict.Delete && !(it.Verdict == Verdict.KeptEditedWork && it.Approved)) continue;
+                if (progress.CancelRequested) break;
+                progress.Current = it.Name;
+                string longPath = "\\\\?\\" + it.FullPath;
+                Guard(longPath);
+                try
                 {
-                    if (it.Verdict != Verdict.Delete) continue;
-                    planned += it.Bytes;
-                    count++;
-                }
-                Interlocked.Exchange(ref PlannedBytes, planned);
-                Interlocked.Exchange(ref Total, count);
-
-                CleanResult result = new CleanResult();
-                foreach (Item it in items)
-                {
-                    if (it.Verdict != Verdict.Delete) continue;
-                    if (CancelRequested) break;
-                    Current = it.Name;
-                    string longPath = "\\\\?\\" + it.FullPath;
-                    Guard(longPath);
-                    try
+                    if (it.IsDirectory)
                     {
-                        if (it.IsDirectory)
+                        DirectoryInfo di = new DirectoryInfo(longPath);
+                        if (di.Exists)
                         {
-                            DirectoryInfo di = new DirectoryInfo(longPath);
-                            if (di.Exists)
+                            if (IsLink(di)) di.Delete();   // removes the link, never its target
+                            else if (it.Category == Category.ToolCaches && ForcedCaches.IsMatch(it.Name)) DeleteDirectory(di);
+                            else
                             {
-                                if (IsLink(di)) di.Delete();   // removes the link, never its target
-                                else DeleteDirectory(di);
+                                string aside = longPath.EndsWith(AsideSuffix, StringComparison.OrdinalIgnoreCase)
+                                    ? longPath : longPath + AsideSuffix;
+                                if (aside == longPath || TryMove(longPath, aside))
+                                {
+                                    longPath = aside;
+                                    DeleteDirectory(new DirectoryInfo(aside));
+                                }
                             }
                         }
-                        else
-                        {
-                            FileInfo fi = new FileInfo(longPath);
-                            if (fi.Exists) DeleteFile(fi);
-                        }
                     }
-                    catch { }
-
-                    bool stillThere = it.IsDirectory ? Directory.Exists(longPath) : File.Exists(longPath);
-                    if (!stillThere) result.Removed++;
-                    else if (!CancelRequested) result.Locked.Add(it.Name);
-                    Interlocked.Increment(ref Done);
+                    else
+                    {
+                        FileInfo fi = new FileInfo(longPath);
+                        if (fi.Exists) DeleteFile(fi);
+                    }
                 }
-                result.BytesFreed = Interlocked.Read(ref BytesDone);
-                result.Cancelled = CancelRequested;
-                return result;
+                catch { }
+
+                bool stillThere = it.IsDirectory ? Directory.Exists(longPath) : File.Exists(longPath);
+                if (!stillThere) result.Removed++;
+                else if (!progress.CancelRequested) result.Locked.Add(it.Name);
+                Interlocked.Increment(ref progress.Done);
             }
-            finally
+            result.BytesFreed = Interlocked.Read(ref progress.BytesDone) - before;
+            result.Cancelled = progress.CancelRequested;
+            return result;
+        }
+
+        /// <summary>Renames a folder. False when a program has something in it open.</summary>
+        public static bool TryMove(string from, string to)
+        {
+            // Virus scanners and the search indexer hold files for a moment, so try more than once.
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                Phase = 0;
+                try
+                {
+                    Directory.Move(from, to);
+                    return true;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                Thread.Sleep(80);
             }
+            return false;
+        }
+
+        /// <summary>Empties the root. The root folder itself and the names in keep stay.</summary>
+        public void CleanContents(Regex keep)
+        {
+            List<FileSystemInfo> children = new List<FileSystemInfo>();
+            foreach (FileSystemInfo e in SafeList(new DirectoryInfo(longRoot)))
+                if (keep == null || !keep.IsMatch(e.Name)) children.Add(e);
+
+            ParallelOptions options = new ParallelOptions();
+            options.MaxDegreeOfParallelism = DeleteThreads;
+            Parallel.ForEach(children, options, delegate(FileSystemInfo e)
+            {
+                if (progress.CancelRequested) return;
+                progress.Current = e.Name;
+                try
+                {
+                    if (!IsDir(e)) DeleteFile((FileInfo)e);
+                    else if (IsLink(e)) { Guard(e.FullName); e.Delete(); }
+                    else DeleteDirectory((DirectoryInfo)e);
+                }
+                catch { }
+            });
         }
 
         void Guard(string longPath)
         {
-            if (longPath == null ||
+            if (measureOnly || longPath == null ||
                 longPath.Length <= longRoot.Length ||
                 !longPath.StartsWith(longRoot, StringComparison.OrdinalIgnoreCase) ||
                 longPath.IndexOf("\\..", StringComparison.Ordinal) >= 0)
-                throw new InvalidOperationException("Refusing to delete outside the temp folder: " + longPath);
+                throw new InvalidOperationException("Refusing to delete outside " + root + ": " + longPath);
         }
 
         void DeleteDirectory(DirectoryInfo dir)
@@ -444,7 +605,7 @@ namespace TempSweep
             Guard(dir.FullName);
             foreach (FileSystemInfo e in SafeList(dir))
             {
-                if (CancelRequested) return;
+                if (progress.CancelRequested) return;
                 try
                 {
                     bool isDir = IsDir(e);
@@ -471,7 +632,7 @@ namespace TempSweep
             if ((file.Attributes & FileAttributes.ReadOnly) != 0)
                 file.Attributes = file.Attributes & ~FileAttributes.ReadOnly;
             file.Delete();
-            Interlocked.Add(ref BytesDone, length);
+            Interlocked.Add(ref progress.BytesDone, length);
         }
 
         // ------------------------------------------------------------- helpers
@@ -503,61 +664,6 @@ namespace TempSweep
             if (text == null) return "";
             if (text.Length <= max) return text;
             return text.Substring(0, max - 1) + "\u2026";
-        }
-    }
-
-    public static class Report
-    {
-        public static string ToJson(Engine engine, int keepHours, ScanResult scan, CleanResult clean)
-        {
-            StringBuilder sb = new StringBuilder();
-            sb.Append("{\n");
-            sb.Append("  \"root\": ").Append(Str(engine.Root)).Append(",\n");
-            sb.Append("  \"keepHours\": ").Append(keepHours).Append(",\n");
-            sb.Append("  \"totalBytes\": ").Append(scan.TotalBytes()).Append(",\n");
-            sb.Append("  \"deletableBytes\": ").Append(scan.Bytes(Verdict.Delete)).Append(",\n");
-            if (clean != null)
-            {
-                sb.Append("  \"freedBytes\": ").Append(clean.BytesFreed).Append(",\n");
-                sb.Append("  \"removed\": ").Append(clean.Removed).Append(",\n");
-                sb.Append("  \"locked\": [");
-                for (int i = 0; i < clean.Locked.Count; i++)
-                {
-                    if (i > 0) sb.Append(", ");
-                    sb.Append(Str(clean.Locked[i]));
-                }
-                sb.Append("],\n");
-            }
-            sb.Append("  \"items\": [\n");
-            for (int i = 0; i < scan.Items.Count; i++)
-            {
-                Item it = scan.Items[i];
-                sb.Append("    {\"name\": ").Append(Str(it.Name));
-                sb.Append(", \"category\": ").Append(Str(it.Category.ToString()));
-                sb.Append(", \"verdict\": ").Append(Str(it.Verdict.ToString()));
-                sb.Append(", \"bytes\": ").Append(it.Bytes);
-                sb.Append(", \"files\": ").Append(it.Files);
-                sb.Append(", \"newest\": ").Append(Str(it.Newest.ToString("o", CultureInfo.InvariantCulture)));
-                sb.Append(i < scan.Items.Count - 1 ? "},\n" : "}\n");
-            }
-            sb.Append("  ]\n}\n");
-            return sb.ToString();
-        }
-
-        public static string Str(string s)
-        {
-            StringBuilder sb = new StringBuilder("\"");
-            foreach (char c in s ?? "")
-            {
-                if (c == '"') sb.Append("\\\"");
-                else if (c == '\\') sb.Append("\\\\");
-                else if (c == '\n') sb.Append("\\n");
-                else if (c == '\r') sb.Append("\\r");
-                else if (c == '\t') sb.Append("\\t");
-                else if (c < 32) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                else sb.Append(c);
-            }
-            return sb.Append('"').ToString();
         }
     }
 }

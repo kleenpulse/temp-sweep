@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: Build and test
-    # The app is .NET Framework WinForms and the tests run the real exe, so this needs Windows.
+    # The app is .NET Framework WPF and the tests run the real exe, so this needs Windows.
     runs-on: windows-latest
     timeout-minutes: 5
     steps:

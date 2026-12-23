@@ -1,8 +1,8 @@
 {
   "name": "temp-sweep",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "One-click cleanup of stale files in the Windows Temp folder",
+  "description": "One-click cleanup of stale temp files and developer caches on Windows",
   "license": "MIT",
   "homepage": "https://github.com/kleenpulse/temp-sweep#readme",
   "repository": {
@@ -16,7 +16,7 @@
     "disk-cleanup",
     "disk-space",
     "developer-tools",
-    "winforms"
+    "wpf"
   ],
   "scripts": {
     "build": "bun build.ts",
