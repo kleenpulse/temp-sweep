@@ -12,8 +12,9 @@ and clears it with one click.
 Developer tools hide their caches in places nobody opens: Bun, uv, npm, Go, Playwright, editors,
 the graphics driver. On the PC this was written for, the Temp folder alone had grown to 24 GB, and
 the caches outside it later held about 50 GB. TempSweep knows where these are. For each one it
-checks whether a program is using it, whether projects depend on it, and whether it holds work that
-exists nowhere else. Then it gives a verdict in plain words.
+checks whether a program is using it and whether projects depend on it, then gives a verdict in
+plain words. In the Temp folder it also looks for work that exists nowhere else: git commits that
+are on no remote, and source files somebody edited there.
 
 ## Install
 
