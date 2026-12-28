@@ -58,15 +58,16 @@ agent to see each folder with its size. The page only measures. Nothing on it ca
 
 - Each time the page measures, it keeps the sizes of that day in
   `%LOCALAPPDATA%\TempSweep\agents.txt`, for 60 days. Nothing leaves your PC.
-- The change is against the reading closest to a week old. The date is always shown.
+- The change is against the reading closest to a week old. One from the last three days is only used when
+  there is nothing older. The date is always shown.
 - Tick **Open this report every Monday at 10:00** and Windows opens the app on this page once a week.
   It is a normal task in Task Scheduler, called "TempSweep weekly report". It is off until you tick it,
   and unticking removes it. If you move `TempSweep.exe`, tick it again. Untick it before you delete the
   app.
 - A folder that belongs to one agent but sits inside another's counts once, for the agent it belongs to.
 - Known limits: work an agent leaves inside your projects is not counted, nor is an agent installed with
-  pnpm, Yarn or pip, or anything reached through a junction or symlink. A file with several hard links
-  counts once for each.
+  another package manager, such as pnpm, pip, winget or Scoop, or anything reached through a junction or
+  symlink. A file with several hard links counts once for each.
 
 ## What it removes, and what it never touches
 

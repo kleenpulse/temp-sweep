@@ -782,9 +782,13 @@ test.concurrent("compares with the reading closest to a week old", async () => {
   // The PC was off last Monday, so that report came a day late.
   put(history, undefined, `codex\t${ago(6.2)}\t5000\r\ncodex\t${ago(13.2)}\t1000\r\n`);
 
-  const { agent } = await readAgents(home, now, history);
+  const late = await readAgents(home, now, history);
+  expect(late.agent("codex")).toMatchObject({ since: expect.stringContaining(ago(6.2).slice(0, 10)), change: 4000 });
 
-  expect(agent("codex")).toMatchObject({ since: expect.stringContaining(ago(6.2).slice(0, 10)), change: 4000 });
+  // Last Monday was missed and somebody looked yesterday: a day is no week.
+  writeFileSync(history, `codex\t${ago(1)}\t8000\r\ncodex\t${ago(13.5)}\t1000\r\n`);
+  const missed = await readAgents(home, now, history);
+  expect(missed.agent("codex")).toMatchObject({ since: expect.stringContaining(ago(13.5).slice(0, 10)), change: 8000 });
 });
 
 test.concurrent("turning off a weekly report that is already gone is not an error", async () => {

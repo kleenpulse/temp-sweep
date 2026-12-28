@@ -209,6 +209,7 @@ namespace TempSweep
     public static class Readings
     {
         const int KeepDays = 60;
+        const double HalfWeek = 3.5;
 
         /// <summary>Compares the agents with the past and adds today. False when today could not be saved.</summary>
         public static bool Record(string file, List<Agent> agents, DateTime now)
@@ -257,15 +258,17 @@ namespace TempSweep
         }
 
         // The readings are from before today. The one closest to a week old is the one to compare with: when
-        // the PC was off last Monday, that is Tuesday's and not the one of two weeks ago.
+        // the PC was off last Monday, that is Tuesday's and not the one of two weeks ago. A look a day or two
+        // ago only counts when there is nothing older.
         static void Compare(Agent agent, List<Reading> readings, DateTime now)
         {
-            agent.Since = Closest(readings, now.AddDays(-7));
+            agent.Since = Closest(readings.FindAll(delegate(Reading r) { return r.Utc <= now.AddDays(-HalfWeek); }), now.AddDays(-7))
+                ?? Closest(readings, now.AddDays(-7));
             agent.Weeks.Clear();
             for (int days = 7; days <= KeepDays; days += 7)
             {
                 Reading r = Closest(readings, now.AddDays(-days));
-                if (r != null && Math.Abs((now.AddDays(-days) - r.Utc).TotalDays) <= 3.5 && !agent.Weeks.Contains(r)) agent.Weeks.Add(r);
+                if (r != null && Math.Abs((now.AddDays(-days) - r.Utc).TotalDays) <= HalfWeek && !agent.Weeks.Contains(r)) agent.Weeks.Add(r);
             }
         }
 

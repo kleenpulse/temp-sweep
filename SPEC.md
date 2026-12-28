@@ -31,7 +31,7 @@ consuming … especially for people using multiple coding agents". Scope = this 
 - V1: agent folders read-only. ⊥ delete path from this page. measure via `Engine.MeasureOnDisk` (Guard refuses delete).
 - V2: byte counted once. folder of agent A inside folder of agent B → A's only (e.g. `.gemini\antigravity`, Claude extension ∈ `.antigravity-ide\extensions`).
 - V3: ⊥ follow junction|symlink: inside folder, folder itself, ∨ any folder above it up to profile|Local|Roaming|Temp.
-- V4: change shown ⇒ date of compared reading shown. compared = reading before today closest to 7 d old, none → "First reading".
+- V4: change shown ⇒ date of compared reading shown. compared = reading ≥ 3.5 d old closest to 7 d, else closest before today, none → "First reading".
 - V5: ≤ 1 reading per agent per local day (last wins). readings > 60 d dropped.
 - V6: stopped measure ⊥ stored ∧ ⊥ compared.
 - V7: ∀ catalog agents stored, 0 bytes too → agent installed|removed later still shows true change.
@@ -45,7 +45,7 @@ consuming … especially for people using multiple coding agents". Scope = this 
 ## §T Tasks
 
 id|status|task|cites
-T1|x|`app/Agents.cs`: agent list + `Readings`; `Brain.MeasureAgents` w/ nested-folder split|V1,V2,V3,V4,V5,V7,V8,V11,I.catalog,I.file
+T1|x|`app/Agents.cs`: agent list + `Readings`; `Brain.MeasureAgents` w/ nested folders skipped|V1,V2,V3,V4,V5,V7,V8,V11,I.catalog,I.file
 T2|x|CLI `--agents`, `--history`, JSON `agents[]`; tests|V2,V3,V4,V5,V7,V8,V9,I.arg.agents,I.arg.history
 T3|x|Agents page: total, rows, past weeks, stop, empty states, icon|V1,V4,V6,V9,I.page
 T4|x|`app/Schedule.cs` + tick + `--weekly`|V10,C3,I.weekly,I.arg.weekly

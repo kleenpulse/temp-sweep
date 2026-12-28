@@ -1257,7 +1257,7 @@ namespace TempSweep
             {
                 // Half a measurement would look like a drop, so it is neither compared nor kept.
                 agentNote = stopped ? "Stopped early, so these sizes are too low. They were not kept."
-                    : brain.RecordAgents(found) ? null : "The past sizes could not be read or saved, so this reading was not kept.";
+                    : brain.RecordAgents(found) ? null : "The past sizes could not be read or saved, so this reading was not kept. They are in " + brain.AgentHistory + ".";
                 agents = found;
                 long all = 0;
                 foreach (Agent agent in agents) all += agent.Bytes;
