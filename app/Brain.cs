@@ -30,6 +30,7 @@ namespace TempSweep
         public string About;
         public string Status = "";
         public string Why = "";
+        public string Past = "";        // earlier sizes, for the details
         public State State;
         public long Bytes;
         public int Items;
@@ -104,6 +105,7 @@ namespace TempSweep
         public readonly Progress Progress = new Progress();
         public readonly Memory Memory;
         public bool AllowWindowsSettings;       // off without a window, so a script cannot turn off hibernation
+        public string AgentHistory;             // file with past sizes of the agents, or null to keep none
 
         readonly Engine temp;
         readonly Places places;                 // null: only the Temp folder
@@ -646,6 +648,47 @@ namespace TempSweep
             finally { Progress.Phase = 0; }
         }
 
+        // -------------------------------------------------------------- agents
+
+        /// <summary>Measures what every known coding agent keeps on this PC, largest first. Reads only.</summary>
+        public List<Agent> MeasureAgents()
+        {
+            Progress.Start(1);
+            try
+            {
+                List<Agent> agents = Agents.For(places, temp.Root, Progress);
+                List<KeyValuePair<Agent, string>> folders = new List<KeyValuePair<Agent, string>>();
+                foreach (Agent agent in agents)
+                    foreach (string path in agent.Paths.Keys) folders.Add(new KeyValuePair<Agent, string>(agent, path));
+                // A folder of one agent can sit inside another's. Each is measured without the others in it, so no
+                // byte counts twice: Antigravity keeps its data in Gemini's folder, and editors keep extensions in theirs.
+                List<string> owned = new List<string>();
+                foreach (KeyValuePair<Agent, string> folder in folders) owned.Add(folder.Value);
+                Interlocked.Exchange(ref Progress.Total, folders.Count);
+                Each(folders, delegate(KeyValuePair<Agent, string> folder)
+                {
+                    if (Progress.CancelRequested) return;
+                    Progress.Current = folder.Key.Name;
+                    long bytes = Directory.Exists(folder.Value) ? Engine.MeasureOnDisk(folder.Value, owned, Progress) : FileSize(folder.Value);
+                    lock (agents) folder.Key.Paths[folder.Value] = bytes;
+                    Interlocked.Increment(ref Progress.Done);
+                });
+                foreach (Agent agent in agents) foreach (long bytes in agent.Paths.Values) agent.Bytes += bytes;
+                agents.Sort(delegate(Agent a, Agent b) { return b.Bytes.CompareTo(a.Bytes); });
+                return agents;
+            }
+            finally { Progress.Phase = 0; }
+        }
+
+        static long FileSize(string path)
+        {
+            try { return new FileInfo(path).Length; }
+            catch { return 0; }
+        }
+
+        /// <summary>Compares the agents with earlier readings and keeps this one. False when it could not be saved.</summary>
+        public bool RecordAgents(List<Agent> agents) { return Readings.Record(AgentHistory, agents, Now); }
+
         // -------------------------------------------------------------- advice
 
         /// <summary>The one or two things worth knowing that a click on Clean will not solve.</summary>
@@ -684,11 +727,12 @@ namespace TempSweep
 
     public static class Report
     {
-        public static string ToJson(Brain brain, Picture picture, CleanResult clean)
+        public static string ToJson(Brain brain, Picture picture, CleanResult clean, List<Agent> agents, string error)
         {
             ScanResult scan = picture.Temp;
             StringBuilder sb = new StringBuilder();
             sb.Append("{\n");
+            if (error != null) sb.Append("  \"error\": ").Append(Str(error)).Append(",\n");
             sb.Append("  \"root\": ").Append(Str(brain.TempRoot)).Append(",\n");
             sb.Append("  \"keepHours\": ").Append(picture.KeepHours).Append(",\n");
             sb.Append("  \"totalBytes\": ").Append(scan.TotalBytes()).Append(",\n");
@@ -700,6 +744,25 @@ namespace TempSweep
                 sb.Append("  \"locked\": ").Append(List(clean.Locked)).Append(",\n");
             }
             sb.Append("  \"advice\": ").Append(List(brain.Advice(picture))).Append(",\n");
+            if (agents != null)
+            {
+                sb.Append("  \"agents\": [\n");
+                for (int i = 0; i < agents.Count; i++)
+                {
+                    Agent a = agents[i];
+                    sb.Append("    {\"id\": ").Append(Str(a.Id));
+                    sb.Append(", \"name\": ").Append(Str(a.Name));
+                    sb.Append(", \"bytes\": ").Append(a.Bytes);
+                    sb.Append(", \"since\": ").Append(a.Since == null ? "null" : Str(a.Since.Utc.ToString("o", CultureInfo.InvariantCulture)));
+                    sb.Append(", \"change\": ").Append(a.Since == null ? "null" : a.Change.ToString(CultureInfo.InvariantCulture));
+                    sb.Append(", \"paths\": [");
+                    int n = 0;
+                    foreach (KeyValuePair<string, long> part in a.Paths)
+                        sb.Append(n++ > 0 ? ", " : "").Append("{\"path\": ").Append(Str(part.Key)).Append(", \"bytes\": ").Append(part.Value).Append("}");
+                    sb.Append(i < agents.Count - 1 ? "]},\n" : "]}\n");
+                }
+                sb.Append("  ],\n");
+            }
             sb.Append("  \"rows\": [\n");
             for (int i = 0; i < picture.Rows.Count; i++)
             {

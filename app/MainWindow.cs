@@ -61,6 +61,8 @@ namespace TempSweep
                 "Large, and never cleaned by this app. It is listed so you know where the space went."),
             new Screen("Big", "Big Folders", "Big Folders", null,
                 "The largest folders on {0}, whether this app knows them or not. This is only a report."),
+            new Screen("Agents", "Agents", "Coding Agents", null,
+                "What each coding agent keeps on this PC: programs, extensions, caches and past sessions. This is only a report."),
         };
 
         sealed class BigLine
@@ -99,6 +101,9 @@ namespace TempSweep
         Picture picture;
         List<BigLine> big;
         string bigNote;
+        List<Agent> agents;
+        string agentNote;
+        CheckBox weeklyTick;
         Screen screen;
         int keep;
         string openRow;
@@ -107,7 +112,7 @@ namespace TempSweep
         bool busy, stoppable, closed, railOpen = true, narrow;
         double railWidth = RailDefault;
 
-        public MainWindow(Brain brain, int keepHours)
+        public MainWindow(Brain brain, int keepHours, bool weekly)
         {
             this.brain = brain;
             int index = Array.IndexOf(KeepChoices, keepHours);
@@ -156,13 +161,13 @@ namespace TempSweep
             RailContent(rescan, "Rescan", "Rescan", "F5");
             navPill = new SlidingPill(Part<Grid>("NavTrack"), Part<Border>("NavPill"), true);
             foreach (Screen s in screens) AddScreen(s);
-            screen = screens[0];
+            screen = Array.Find(screens, delegate(Screen s) { return s.Id == (weekly ? "Agents" : "Overview"); });
             screen.Button.IsChecked = true;
 
             rescan.Click += delegate { StartLook(); };
             fold.Click += delegate { ToggleRail(); };
             theme.Click += delegate { FlipTheme(); };
-            measure.Click += delegate { StartMeasure(); };
+            measure.Click += delegate { if (screen.Id == "Agents") StartAgents(); else StartMeasure(); };
             go.Click += delegate { OnGo(); };
             QuietScroll.Attach(page);
             QuietScroll.Attach(Part<ScrollViewer>("NavScroll"));
@@ -181,7 +186,8 @@ namespace TempSweep
                 DrawRail(false);
                 DrawThemeButton();
                 Show(screen);
-                StartLook();
+                if (weekly) StartAgents();      // the look follows it
+                else StartLook();
             };
 
             timer.Interval = TimeSpan.FromMilliseconds(100);
@@ -381,6 +387,7 @@ namespace TempSweep
                 if (!IsLoaded || screen == s) return;
                 Show(s);
                 if (s.Id == "Big" && big == null) StartMeasure();
+                if (s.Id == "Agents" && agents == null) StartAgents();
             };
             nav.Children.Add(button);
         }
@@ -538,10 +545,12 @@ namespace TempSweep
             tracks.Clear();
             cards.Children.Clear();
             heroValue = null;
-            measure.Visibility = screen.Id == "Big" ? Visibility.Visible : Visibility.Collapsed;
-            Labelled(measure, "Rescan", big == null ? "Measure" : "Measure Again");
+            weeklyTick = null;
+            measure.Visibility = screen.Id == "Big" || screen.Id == "Agents" ? Visibility.Visible : Visibility.Collapsed;
+            Labelled(measure, "Rescan", (screen.Id == "Big" ? big == null : agents == null) ? "Measure" : "Measure Again");
 
             if (screen.Id == "Big") DrawBig();
+            else if (screen.Id == "Agents") DrawAgents();
             else if (picture == null)
             {
                 if (busy) DrawEmpty("Looking At " + brain.Drive, "This takes a few seconds, and longer when the caches are large.");
@@ -832,6 +841,7 @@ namespace TempSweep
 
         Border Verdictify(Row row)
         {
+            if (row.Group == Catalog.Agents) return Chip(null, row.Status, "Ground", row.Status.StartsWith("Up", StringComparison.Ordinal) ? "ForecastInk" : "Ink2");
             switch (row.State)
             {
                 case State.Ready: return row.Bytes == 0 && row.Items == 0 ? Chip(null, row.Status, "Ground", "Ink3") : Chip("Check", row.Status, "Ground", "Ink2");
@@ -887,6 +897,12 @@ namespace TempSweep
             Paragraph(body, row.About, "Ink2");
             string since = brain.SinceCleaned(row);
             if (since != null) Paragraph(body, since, "Ink2");
+            Paragraph(body, row.Past, "Ink2");
+            if (row.Group == Catalog.Agents)
+            {
+                body.Children.Add(Paged(row.Paths.Count, ItemsPerPage, delegate(int i) { return AgentFolder(row.Paths[i], row.PathBytes[row.Paths[i]]); }));
+                return body;
+            }
 
             foreach (string path in row.Paths)
             {
@@ -1071,9 +1087,14 @@ namespace TempSweep
                 if (s.Group == null) continue;
                 long bytes = 0;
                 foreach (Row row in picture.Rows) if (row.Group == s.Group) bytes += row.Bytes;
-                s.Side.Text = bytes < 1 << 20 ? "" : bytes >= 1L << 30 ? (bytes / (double)(1L << 30)).ToString("0.0") + " GB" : (bytes >> 20) + " MB";
+                s.Side.Text = ShortSize(bytes);
                 if (s.Id == "Windows") s.Button.Visibility = bytes > 0 ? Visibility.Visible : Visibility.Collapsed;
             }
+        }
+
+        static string ShortSize(long bytes)
+        {
+            return bytes < 1 << 20 ? "" : bytes >= 1L << 30 ? (bytes / (double)(1L << 30)).ToString("0.0") + " GB" : (bytes >> 20) + " MB";
         }
 
         // ---------------------------------------------------------------- work
@@ -1154,6 +1175,7 @@ namespace TempSweep
             string open = openRow;
             Draw();
             if (open != null) Open(open);
+            if (screen.Id == "Agents" && agents == null && error == null) StartAgents();    // picked during the look
         }
 
         async void StartMeasure()
@@ -1213,6 +1235,203 @@ namespace TempSweep
             head.Children.Add(At(Text("Small", bigNote, "Ink2"), 1));
             body.Children.Add(head);
             body.Children.Add(Paged(big.Count, FoldersPerPage, delegate(int i) { return DrawFolder(big[i], big[0].Bytes); }));
+        }
+
+        // -------------------------------------------------------------- agents
+
+        async void StartAgents()
+        {
+            if (busy) return;
+            Begin(1, 0, true);
+            if (agents == null) Draw();
+            List<Agent> found = null;
+            string error = null;
+            try { found = await Task.Run(() => brain.MeasureAgents()); }
+            catch (Exception ex) { error = ex.GetBaseException().Message; }
+            if (closed) return;
+
+            bool stopped = brain.Progress.CancelRequested;
+            SetBusy(false, false);
+            if (found == null) Tell("Rose", "Alert", "Measuring Failed", error);
+            else
+            {
+                // Half a measurement would look like a drop, so it is neither compared nor kept.
+                agentNote = stopped ? "Stopped early, so these sizes are too low. They were not kept."
+                    : brain.RecordAgents(found) ? null : "The past sizes could not be read or saved, so this reading was not kept. They are in " + brain.AgentHistory + ".";
+                agents = found;
+                long all = 0;
+                foreach (Agent agent in agents) all += agent.Bytes;
+                foreach (Screen s in screens) if (s.Id == "Agents") s.Side.Text = ShortSize(all);
+            }
+            openRow = null;
+            Draw();
+            if (picture == null) StartLook();
+        }
+
+        void DrawAgents()
+        {
+            if (agents == null)
+            {
+                DrawEmpty(busy ? "Measuring Your Agents" : "Not Measured Yet",
+                    busy ? "This reads the size of every folder they keep and changes nothing."
+                         : "Measure to see how much each coding agent keeps on this PC.");
+                return;
+            }
+
+            long all = 0, change = 0;
+            Reading since = null;
+            List<Row> list = new List<Row>();
+            foreach (Agent agent in agents)
+            {
+                all += agent.Bytes;
+                if (agent.Since != null)
+                {
+                    change += agent.Change;
+                    if (since == null || agent.Since.Utc < since.Utc) since = agent.Since;
+                }
+                if (agent.Bytes > 0 || agent.Since != null && agent.Since.Bytes > 0) list.Add(AgentRow(agent));
+            }
+
+            StackPanel body = AddCard(cards);
+            body.Children.Add(Text("Caps", "All agents together", "Ink2"));
+            string[] parts = Format.Size(all).Split(' ');
+            TextBlock unit = Text("CardTitle", parts[1] == "bytes" ? "Bytes" : parts[1], null);
+            unit.VerticalAlignment = VerticalAlignment.Bottom;
+            unit.Margin = new Thickness(7, 0, 0, 3);
+            StackPanel number = Across(Text("Numeral", parts[0], null), unit);
+            number.Margin = new Thickness(0, 5, 0, 0);
+            body.Children.Add(number);
+            TextBlock line = Text("Body", agentNote ?? (since == null
+                ? "This is the first reading. The next one, from tomorrow on, shows what grew."
+                : ChangeWords(change) + " since " + Day(since) + "."), "Ink2");
+            line.Margin = new Thickness(0, 3, 0, 14);
+            line.TextWrapping = TextWrapping.Wrap;
+            body.Children.Add(line);
+            body.Children.Add(WeeklySwitch());
+
+            if (list.Count == 0)
+            {
+                DrawEmpty("No Agents Found", "None of the coding agents this app knows keeps anything here.");
+                return;
+            }
+            body = AddCard(cards);
+            TextBlock count = Text("Caps", list.Count.ToString(), null);
+            count.Margin = new Thickness(8, 0, 0, 0);
+            StackPanel head = Across(Text("Caps", "Agents", "Ink2"), count);
+            head.Margin = new Thickness(0, 0, 0, 8);
+            body.Children.Add(head);
+            foreach (Row row in list) body.Children.Add(DrawRow(row, Math.Max(1, agents[0].Bytes)));
+        }
+
+        static string Day(Reading reading)
+        {
+            return reading.Utc.ToLocalTime().ToString("d MMM", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        static string ChangeWords(long change)
+        {
+            // A few files always move. Less than this is not worth a word.
+            return Math.Abs(change) < 1 << 20 ? "No change" : (change > 0 ? "Up " : "Down ") + Format.Size(Math.Abs(change));
+        }
+
+        Row AgentRow(Agent agent)
+        {
+            Row row = new Row();
+            row.Id = "agent-" + agent.Id;
+            row.Group = Catalog.Agents;
+            row.State = State.Report;
+            row.Title = agent.Name;
+            row.Bytes = agent.Bytes;
+            foreach (KeyValuePair<string, long> part in agent.Paths)
+                if (part.Value > 0) { row.Paths.Add(part.Key); row.PathBytes[part.Key] = part.Value; }
+            row.Paths.Sort(delegate(string a, string b) { return row.PathBytes[b].CompareTo(row.PathBytes[a]); });
+
+            row.Status = agent.Since != null ? ChangeWords(agent.Change) : agentNote == null ? "First reading" : "Not compared";
+            row.About = row.Paths.Count == 0 ? "Nothing is left of it."
+                : (row.Paths.Count == 1 ? "All of it in " : "Most of it in ") + System.IO.Path.GetFileName(row.Paths[0]) + ".";
+            if (agent.Since != null) row.About = "Since " + Day(agent.Since) + ". " + row.About;
+            if (agent.Weeks.Count > 0)
+            {
+                List<string> weeks = new List<string>();
+                foreach (Reading week in agent.Weeks) weeks.Add(Day(week) + ": " + Format.Size(week.Bytes));
+                row.Past = "Week by week, newest first. " + string.Join(", ", weeks.ToArray()) + ".";
+            }
+            return row;
+        }
+
+        FrameworkElement AgentFolder(string path, long bytes)
+        {
+            Grid line = Columns(76, "*", "Auto");
+            line.Height = 40;
+            TextBlock size = Text("Small", Format.Size(bytes), null);
+            size.HorizontalAlignment = HorizontalAlignment.Right;
+            size.VerticalAlignment = VerticalAlignment.Center;
+            line.Children.Add(size);
+            TextBlock where = Text("Data", path, "Ink2");
+            where.Margin = new Thickness(14, 0, 12, 0);
+            where.VerticalAlignment = VerticalAlignment.Center;
+            where.TextTrimming = TextTrimming.CharacterEllipsis;
+            where.ToolTip = path;
+            line.Children.Add(At(where, 1));
+            Button open = QuietButton("Folder", "Open Folder", "Ground");
+            open.Height = 32;
+            open.Click += delegate { OpenFolder(path); };
+            line.Children.Add(At(open, 2));
+            return line;
+        }
+
+        // Windows holds the answer, so the tick waits for it instead of remembering its own.
+        FrameworkElement WeeklySwitch()
+        {
+            CheckBox tick = new CheckBox();
+            tick.Style = (Style)FindResource("Tick");
+            tick.VerticalAlignment = VerticalAlignment.Center;
+            tick.Margin = new Thickness(1, 0, 11, 0);
+            tick.IsEnabled = false;
+            AutomationProperties.SetName(tick, "Open this report every Monday at 10:00");
+            StackPanel words = new StackPanel();
+            words.Children.Add(Text("Strong", "Open this report every Monday at 10:00", null));
+            TextBlock how = Text("Small", "Windows opens the app for it, or as soon as the PC is on again. Nothing keeps running in between.", "Ink3");
+            how.TextWrapping = TextWrapping.Wrap;
+            words.Children.Add(how);
+            Grid line = Columns("Auto", "*");
+            line.Children.Add(tick);
+            line.Children.Add(At(words, 1));
+            weeklyTick = tick;
+            ReadSchedule(tick, null);
+            return line;
+        }
+
+        async void ReadSchedule(CheckBox tick, bool? wanted)
+        {
+            tick.IsEnabled = false;
+            string error = null;
+            bool on = false;
+            await Task.Run(() =>
+            {
+                try
+                {
+                    if (wanted == true) Schedule.TurnOn();
+                    if (wanted == false) Schedule.TurnOff();
+                }
+                catch (Exception ex) { error = ex.GetBaseException().Message; }
+                on = Schedule.IsOn();
+            });
+            if (closed) return;
+            if (error != null) Tell("Rose", "Alert", "The Weekly Report Was Not Changed", error);
+            if (tick != weeklyTick) return;     // the page was drawn again
+            tick.Checked -= OnWeekly;
+            tick.Unchecked -= OnWeekly;
+            tick.IsChecked = on;
+            tick.Checked += OnWeekly;
+            tick.Unchecked += OnWeekly;
+            tick.IsEnabled = true;
+        }
+
+        void OnWeekly(object sender, RoutedEventArgs e)
+        {
+            CheckBox tick = (CheckBox)sender;
+            ReadSchedule(tick, tick.IsChecked == true);
         }
 
         FrameworkElement DrawFolder(BigLine folder, long largest)

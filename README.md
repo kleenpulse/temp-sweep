@@ -19,7 +19,7 @@ are on no remote, and source files somebody edited there.
 ## Install
 
 Download `TempSweep.exe` from the [latest release](https://github.com/kleenpulse/temp-sweep/releases/latest)
-and run it. There is no installer. The exe is about 330 KB and needs nothing else.
+and run it. There is no installer. The exe is about 350 KB and needs nothing else.
 
 - It needs Windows 10 (version 1903 or newer) or Windows 11. Both come with .NET Framework 4.8,
   which is all the app uses.
@@ -40,6 +40,8 @@ large), and waits. Click **Clean**.
 - The app remembers which rows you tick and untick.
 - **Big Folders** measures the largest folders on the drive, including ones the app does not know,
   and shows how much they grew since the last time. It is only a report.
+- **Agents** shows how much each coding agent keeps on the PC (Claude Code, Codex, Cursor, Copilot,
+  Gemini, OpenCode and more), and what changed in a week. See [below](#the-weekly-agents-report).
 - **Keep the last**, on the Temp card, sets the keep window: 1 hour, 6 hours, 24 hours (default),
   3 days or 7 days.
 - While it deletes, the button turns into **Stop**.
@@ -47,6 +49,25 @@ large), and waits. Click **Clean**.
   rail, and `Esc` closes an open row.
 
 Deleted files do not go to the Recycle Bin. The space comes back straight away.
+
+## The weekly Agents report
+
+The **Agents** page adds up everything an agent keeps under your user profile: its program when it is
+installed there, global Bun and npm packages, editor extensions, caches and past sessions. Click an
+agent to see each folder with its size. The page only measures. Nothing on it can be cleaned.
+
+- Each time the page measures, it keeps the sizes of that day in
+  `%LOCALAPPDATA%\TempSweep\agents.txt`, for 60 days. Nothing leaves your PC.
+- The change is against the reading closest to a week old. One from the last three days is only used when
+  there is nothing older. The date is always shown.
+- Tick **Open this report every Monday at 10:00** and Windows opens the app on this page once a week.
+  It is a normal task in Task Scheduler, called "TempSweep weekly report". It is off until you tick it,
+  and unticking removes it. If you move `TempSweep.exe`, tick it again. Untick it before you delete the
+  app.
+- A folder that belongs to one agent but sits inside another's counts once, for the agent it belongs to.
+- Known limits: work an agent leaves inside your projects is not counted, nor is an agent installed with
+  another package manager, such as pnpm, pip, winget or Scoop, or anything reached through a junction or
+  symlink. A file with several hard links counts once for each.
 
 ## What it removes, and what it never touches
 
@@ -111,13 +132,15 @@ this.
 ```
 TempSweep.exe --scan  --report out.json                    # the Temp folder
 TempSweep.exe --scan  --all --report out.json              # and every known cache
+TempSweep.exe --scan  --all --agents --report out.json     # and every coding agent
 TempSweep.exe --clean --all --only uv,npm --report out.json
 ```
 
 `--clean` clears the rows that start ticked, or exactly the ones in `--only`. It never changes
-hibernation. `--keep-hours N` sets the keep window. `--root DIR` points it at another Temp folder,
-`--home DIR` at another user profile, and `--now ISO-TIME` pins its clock. These three exist for the
-tests.
+hibernation. `--keep-hours N` sets the keep window. `--history FILE` compares the agents with the
+readings in that file and adds this one; without it no reading is kept. `--root DIR` points it at
+another Temp folder, `--home DIR` at another user profile, and `--now ISO-TIME` pins its clock. These
+three exist for the tests.
 
 ## Build and test
 
@@ -133,7 +156,7 @@ The same `bun test` runs on GitHub Actions, on a Windows runner, for every push 
 pull request.
 
 Bun is the build and test runner. The app is C# and WPF on .NET Framework 4.8 because Bun has no
-native window toolkit, and this keeps the exe at about 330 KB with nothing to install. The tests run
+native window toolkit, and this keeps the exe at about 350 KB with nothing to install. The tests run
 the exe without its window, so look at the window yourself after a change to it.
 
 ## Layout
@@ -142,6 +165,8 @@ the exe without its window, so look at the window yourself after a change to it.
 app\Catalog.cs     the known caches: where they are, what clearing costs
 app\Brain.cs       judges every row, cleans the ticked ones, writes the report
 app\Engine.cs      scan and delete rules for one folder
+app\Agents.cs      the known coding agents, and their past sizes
+app\Schedule.cs    the weekly task in Windows' Task Scheduler
 app\Running.cs     which running program uses which folder
 app\Memory.cs      your ticks, past sizes and theme (%LOCALAPPDATA%\TempSweep\memory.txt)
 app\MainWindow.cs  the window: its screens, rows and buttons
@@ -163,7 +188,8 @@ engine.test.ts     end-to-end tests
 
 Issues and pull requests are welcome. A change to what gets deleted needs a test in
 `engine.test.ts` that checks the disk afterwards. A new cache is one entry in
-`app\Catalog.cs`: where it is, what clearing it costs, and how to recognise it.
+`app\Catalog.cs`: where it is, what clearing it costs, and how to recognise it. A new coding agent is
+one line in `app\Agents.cs`: its folders, the ids of its editor extensions and the names of its npm packages.
 
 ## License
 

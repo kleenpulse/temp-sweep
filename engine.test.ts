@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -48,6 +49,13 @@ type Report = {
     paths: string[];
   }[];
   items: { name: string; category: string; verdict: string; reason: string; bytes: number; files: number }[];
+  agents?: {
+    id: string;
+    bytes: number;
+    since: string | null;
+    change: number | null;
+    paths: { path: string; bytes: number }[];
+  }[];
 };
 
 // On a machine that has not run them yet (a fresh CI runner), the C# compiler and the exe each
@@ -575,4 +583,226 @@ test.concurrent("a cache moved to another place with a junction keeps its juncti
   expect(row("pip")?.freed).toBe(big.length);
   expect(readdirSync(elsewhere)).toEqual([]);
   expect(existsSync(join(local, "pip", "Cache"))).toBe(true);
+});
+
+// Looks at the agents of a throwaway home at a given day, keeping its readings in one file.
+async function readAgents(home: string, now: Date, history?: string) {
+  const more = history ? ["--history", history] : [];
+  const { code, report, row } = await run(["--scan", "--home", home, "--agents", ...more], now);
+  return { code, report, row, agent: (id: string) => report.agents?.find((a) => a.id === id) };
+}
+const DAY = 24 * HOUR;
+const kb = (n: number) => "x".repeat(n * 1000);
+
+test.concurrent("counts every folder of an agent once, for the agent that owns it", async () => {
+  const { home, local, roaming } = newHome("agents");
+  put(join(home, ".claude", "projects", "p", "chat.jsonl"), undefined, kb(1));
+  put(join(home, ".claude-work", "projects", "p", "chat.jsonl"), undefined, kb(2));
+  put(join(home, ".claude-other-tool", "data"), undefined, kb(900)); // not an account of Claude Code
+  put(join(home, ".local", "bin", "claude.exe"), undefined, kb(4));
+  put(join(local, "Temp", "claude", "s", "1", "x"), undefined, kb(8));
+  // Antigravity lives inside Gemini's folder, and holds an extension of Claude Code.
+  put(join(home, ".gemini", "settings.json"), undefined, kb(16));
+  put(join(home, ".gemini", "antigravity", "brain", "x"), undefined, kb(32));
+  put(join(home, ".antigravity-ide", "extensions", "anthropic.claude-code-2.1.0", "x"), undefined, kb(64));
+  put(join(home, ".antigravity-ide", "argv.json"), undefined, kb(128));
+  // Extensions: every version, and what they stored globally and per project.
+  put(join(home, ".vscode", "extensions", "github.copilot-1.0.0", "x"), undefined, kb(1));
+  put(join(home, ".vscode", "extensions", "github.copilot-1.1.0", "x"), undefined, kb(2));
+  put(join(home, ".vscode", "extensions", "github.copilot-chat-0.9.0", "x"), undefined, kb(4));
+  put(join(home, ".vscode", "extensions", "somebody.else-1.0.0", "x"), undefined, kb(900));
+  put(join(roaming, "Code", "User", "globalStorage", "github.copilot-chat", "x"), undefined, kb(8));
+  put(join(roaming, "Code", "User", "workspaceStorage", "abc", "GitHub.copilot-chat", "x"), undefined, kb(16));
+
+  const { report, agent } = await readAgents(home, new Date());
+
+  expect(agent("claude-code")?.bytes).toBe((1 + 2 + 4 + 8 + 64) * 1000);
+  expect(agent("gemini")?.bytes).toBe(16_000);
+  expect(agent("antigravity")?.bytes).toBe((32 + 128) * 1000);
+  expect(agent("copilot")?.bytes).toBe((1 + 2 + 4 + 8 + 16) * 1000);
+  expect(agent("codex")).toMatchObject({ bytes: 0, since: null, change: null, paths: [] });
+  // The agents are a report of their own: none of them became a row that could be ticked.
+  expect(report.rows.filter((r) => !r.id.startsWith("temp-"))).toEqual([]);
+});
+
+test.concurrent("an agent folder that is a link counts nothing, and links inside are not followed", async () => {
+  const { home } = newHome("agent-links");
+  const outside = join(work, "agent-links", "outside");
+  put(join(outside, "projects", "x"), undefined, kb(900));
+  put(join(home, ".claude", "projects", "chat.jsonl"), undefined, kb(1));
+  symlinkSync(outside, join(home, ".claude", "skills"), "junction");
+  symlinkSync(outside, join(home, ".claude-moved"), "junction");
+
+  const { agent } = await readAgents(home, new Date());
+
+  expect(agent("claude-code")?.bytes).toBe(1000);
+});
+
+test.concurrent("a sparse file counts what it takes on disk, not the length it claims", async () => {
+  const { home } = newHome("agent-sparse");
+  const image = join(home, ".codex", "vm", "disk.vhdx");
+  put(image);
+  const fsutil = join(process.env.WINDIR ?? "C:\\Windows", "System32", "fsutil.exe");
+  expect(Bun.spawnSync([fsutil, "sparse", "setflag", image]).exitCode).toBe(0);
+  truncateSync(image, 500_000_000);
+  expect(statSync(image).size).toBe(500_000_000);
+
+  const { agent } = await readAgents(home, new Date());
+
+  expect(agent("codex")?.bytes).toBeGreaterThan(0);
+  expect(agent("codex")?.bytes).toBeLessThan(1_000_000);
+});
+
+test.concurrent("compares an agent with its reading of a week ago", async () => {
+  const { home } = newHome("agent-weeks");
+  const history = join(work, "agent-weeks", "agents.txt");
+  const start = new Date();
+  const day = (n: number) => new Date(start.getTime() + n * DAY);
+  const chat = join(home, ".codex", "sessions", "a.jsonl");
+
+  put(chat, undefined, kb(10));
+  expect((await readAgents(home, day(0), history)).agent("codex")).toMatchObject({ bytes: 10_000, since: null, change: null });
+
+  // Not a week yet: the oldest reading there is, and its date says so.
+  put(chat, undefined, kb(12));
+  put(join(home, ".cursor", "x"), undefined, kb(5));
+  const third = await readAgents(home, day(3), history);
+  expect(third.agent("codex")).toMatchObject({ since: expect.stringContaining(day(0).toISOString().slice(0, 10)), change: 2000 });
+  // Cursor came after the first reading, which found nothing.
+  expect(third.agent("cursor")).toMatchObject({ bytes: 5000, change: 5000 });
+
+  // Ten days on, the reading of day 3 is the newest that is a week old.
+  put(chat, undefined, kb(11));
+  expect((await readAgents(home, day(10), history)).agent("codex")).toMatchObject({
+    since: expect.stringContaining(day(3).toISOString().slice(0, 10)),
+    change: -1000,
+  });
+
+  // The same day again replaces its reading, and an agent that was removed still shows what it gave back.
+  rmSync(join(home, ".codex"), { recursive: true });
+  expect((await readAgents(home, day(10), history)).agent("codex")).toMatchObject({ bytes: 0, change: -12_000 });
+  const kept = () => readFileSync(history, "utf8").split("\r\n").filter((line) => line.startsWith("codex\t"));
+  expect(kept().map((line) => Number(line.split("\t")[2]))).toEqual([0, 12_000, 10_000]);
+
+  // Readings older than 60 days go.
+  await readAgents(home, day(65), history);
+  expect(kept()).toHaveLength(2);
+});
+
+test.concurrent("never writes over a history it cannot read", async () => {
+  const { home } = newHome("agent-locked");
+  const history = join(work, "agent-locked", "agents.txt");
+  const before = `codex\t${new Date(Date.now() - 7 * DAY).toISOString()}\t5000\r\n`;
+  put(history, undefined, before);
+
+  const held = Bun.spawn(
+    [
+      join(process.env.WINDIR ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      "-NoProfile", "-NonInteractive", "-Command",
+      "$f = [IO.File]::Open($env:HELD, 'Open', 'ReadWrite', 'None'); 'up'; Start-Sleep 60",
+    ],
+    { env: { ...process.env, HELD: history }, stdout: "pipe", stderr: "ignore" },
+  );
+  try {
+    await held.stdout.getReader().read();
+    const { code, report } = await readAgents(home, new Date(), history);
+    expect(code).toBe(1);
+    expect(report.error).toContain("agents.txt");
+  } finally {
+    held.kill();
+    await held.exited;
+  }
+  expect(readFileSync(history, "utf8")).toBe(before);
+});
+
+test.concurrent("nothing behind a link counts, however deep the link is", async () => {
+  const { home } = newHome("agent-deep-links");
+  put(join(home, ".vscode", "extensions", "anthropic.claude-code-2.1.0", "x"), undefined, kb(50));
+  put(join(home, ".cursor", "data"), undefined, kb(20));
+  symlinkSync(join(home, ".vscode", "extensions"), join(home, ".cursor", "extensions"), "junction");
+  const moved = join(work, "agent-deep-links", "moved-gemini");
+  put(join(moved, "antigravity", "brain"), undefined, kb(70));
+  symlinkSync(moved, join(home, ".gemini"), "junction");
+
+  const { agent } = await readAgents(home, new Date());
+
+  expect(agent("claude-code")?.bytes).toBe(50_000);
+  expect(agent("cursor")?.bytes).toBe(20_000);
+  expect(agent("gemini")?.bytes).toBe(0);
+  expect(agent("antigravity")?.bytes).toBe(0);
+});
+
+test.concurrent("counts agents installed as global packages of Bun and npm", async () => {
+  const { home, roaming } = newHome("agent-packages");
+  const bun = join(home, ".bun", "install", "global", "node_modules");
+  const npm = join(roaming, "npm", "node_modules");
+  put(join(bun, "@openai", "codex", "bin.js"), undefined, kb(1));
+  put(join(bun, "@openai", "codex-win32-x64", "codex.exe"), undefined, kb(2));
+  put(join(bun, "@openai", "agents", "index.js"), undefined, kb(900)); // a library, not Codex
+  put(join(npm, "@anthropic-ai", "claude-code", "cli.js"), undefined, kb(4));
+  put(join(npm, "opencode-ai", "bin.js"), undefined, kb(8));
+
+  const { agent } = await readAgents(home, new Date());
+
+  expect(agent("codex")?.bytes).toBe(3000);
+  expect(agent("claude-code")?.bytes).toBe(4000);
+  expect(agent("opencode")?.bytes).toBe(8000);
+});
+
+test.concurrent("an odd extension folder name does not stop the measurement", async () => {
+  const { home } = newHome("agent-odd-name");
+  put(join(home, ".vscode", "extensions", "anthropic.claude-code-", "x"), undefined, kb(1));
+  const { code, agent } = await readAgents(home, new Date());
+  expect(code).toBe(0);
+  expect(agent("claude-code")?.bytes).toBe(0);
+});
+
+test.concurrent("a history file that holds something else stays as it is, and a clean still reports", async () => {
+  const { home, local } = newHome("agent-notes");
+  const notes = join(work, "agent-notes", "notes.txt");
+  const text = `codex\t${new Date(Date.now() - 7 * DAY).toISOString()}\t5000\r\nbuy milk\r\n`;
+  put(notes, undefined, text);
+  put(join(local, "npm-cache", "_cacache", "blob"), undefined, big);
+
+  const { code, report, row } = await sweepHome(home, "--clean", threeDaysOn(), "--agents", "--history", notes);
+
+  expect(code).toBe(1);
+  expect(report.error).toContain("notes.txt");
+  expect(readFileSync(notes, "utf8")).toBe(text);
+  expect(readdirSync(dirname(notes)).sort()).toEqual(["home", "notes.txt"]);
+  expect(row("npm")?.freed).toBe(big.length);
+});
+
+test.concurrent("compares with the reading closest to a week old", async () => {
+  const { home } = newHome("agent-closest");
+  const history = join(work, "agent-closest", "agents.txt");
+  const now = new Date();
+  const ago = (days: number) => new Date(now.getTime() - days * DAY).toISOString();
+  put(join(home, ".codex", "x"), undefined, kb(9));
+  // The PC was off last Monday, so that report came a day late.
+  put(history, undefined, `codex\t${ago(6.2)}\t5000\r\ncodex\t${ago(13.2)}\t1000\r\n`);
+
+  const late = await readAgents(home, now, history);
+  expect(late.agent("codex")).toMatchObject({ since: expect.stringContaining(ago(6.2).slice(0, 10)), change: 4000 });
+
+  // Last Monday was missed and somebody looked yesterday: a day is no week.
+  writeFileSync(history, `codex\t${ago(1)}\t8000\r\ncodex\t${ago(13.5)}\t1000\r\n`);
+  const missed = await readAgents(home, now, history);
+  expect(missed.agent("codex")).toMatchObject({ since: expect.stringContaining(ago(13.5).slice(0, 10)), change: 8000 });
+});
+
+test.concurrent("turning off a weekly report that is already gone is not an error", async () => {
+  // The task has a name of its own here, so the real one is never touched. Nothing is registered.
+  const script = `$ErrorActionPreference = 'Stop'
+    $app = [Reflection.Assembly]::LoadFrom($env:APP).GetType('TempSweep.Schedule')
+    $app.GetField('TaskName').SetValue($null, 'TempSweep test, never registered')
+    [void]$app.GetMethod('TurnOff').Invoke($null, $null)
+    $app.GetMethod('IsOn').Invoke($null, $null)`;
+  const powershell = join(process.env.WINDIR ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const proc = Bun.spawn([powershell, "-NoProfile", "-NonInteractive", "-Command", script], {
+    env: { ...process.env, APP: exe }, stdout: "pipe", stderr: "pipe",
+  });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  expect(err).toBe("");
+  expect(out.trim()).toBe("False");
 });

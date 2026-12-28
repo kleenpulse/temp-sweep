@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -160,6 +161,8 @@ namespace TempSweep
 
         readonly Progress progress;
         readonly bool measureOnly;
+        bool onDisk;        // count what sparse and compressed files take, not the length they claim
+        HashSet<string> skip;   // folders measured on their own, or null
 
         // Test hook: pins the clock so age rules can be checked without waiting.
         public DateTime? FixedNowUtc;
@@ -198,6 +201,30 @@ namespace TempSweep
         public static Item MeasureOnly(string folder, Progress progress)
         {
             return new Engine(folder, progress, true).MeasureContents(null);
+        }
+
+        /// <summary>
+        /// The space a folder takes, which a disk image of 10 GB that holds 2 GB fills only partly.
+        /// Folders named in apart are left out: they belong to somebody else, who measures them.
+        /// </summary>
+        public static long MeasureOnDisk(string folder, IEnumerable<string> apart, Progress progress)
+        {
+            Engine engine = new Engine(folder, progress, true);
+            engine.onDisk = true;
+            engine.skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in apart) engine.skip.Add("\\\\?\\" + path);
+            return engine.MeasureContents(null).Bytes;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetCompressedFileSizeW(string file, out uint high);
+
+        long SizeOf(FileInfo file)
+        {
+            if (!onDisk || (file.Attributes & (FileAttributes.SparseFile | FileAttributes.Compressed)) == 0) return file.Length;
+            uint high, low = GetCompressedFileSizeW(file.FullName, out high);
+            if (low == uint.MaxValue && Marshal.GetLastWin32Error() != 0) return file.Length;
+            return (long)high << 32 | low;
         }
 
         public string Root { get { return root; } }
@@ -261,7 +288,7 @@ namespace TempSweep
             foreach (FileSystemInfo e in SafeList(new DirectoryInfo(longRoot)))
             {
                 if (progress.CancelRequested) break;
-                if (keep != null && keep.IsMatch(e.Name)) continue;
+                if (keep != null && keep.IsMatch(e.Name) || skip != null && skip.Contains(e.FullName)) continue;
                 Item child = MakeItem(e, Category.ToolCaches);
                 string edited;
                 Measure(child, new List<string>(), out edited);
@@ -342,7 +369,7 @@ namespace TempSweep
                 try
                 {
                     newest = Later(Later(newest, fi.LastWriteTimeUtc), fi.CreationTimeUtc);
-                    if (!IsLink(fi)) bytes = fi.Length;
+                    if (!IsLink(fi)) bytes = SizeOf(fi);
                     files = 1;
                     if (LooksEdited(fi)) edited = fi.Name;
                 }
@@ -367,6 +394,7 @@ namespace TempSweep
                         {
                             bool isDir, isLink;
                             try { isDir = IsDir(e); isLink = IsLink(e); } catch { continue; }
+                            if (skip != null && skip.Contains(e.FullName)) continue;
                             if (isDir && !isLink)
                             {
                                 if (!f.UnderNodeModules && f.Depth <= GitSearchDepth && e.Name == ".git")
@@ -384,7 +412,7 @@ namespace TempSweep
                                 try
                                 {
                                     FileInfo fi = (FileInfo)e;
-                                    if (!isLink) bytes += fi.Length;
+                                    if (!isLink) bytes += SizeOf(fi);
                                     files++;
                                     newest = Later(Later(newest, fi.LastWriteTimeUtc), fi.CreationTimeUtc);
                                     if (edited == null && !f.Generated && LooksEdited(fi))

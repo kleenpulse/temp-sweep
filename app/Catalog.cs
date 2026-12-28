@@ -81,6 +81,7 @@ namespace TempSweep
         public const string Apps = "App caches";
         public const string Windows = "Windows";
         public const string Untouched = "Never touched";
+        public const string Agents = "Agents";      // rows of the Agents page, which nothing here cleans
 
         public static List<Cache> For(Places at)
         {
