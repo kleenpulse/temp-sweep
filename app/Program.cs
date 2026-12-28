@@ -13,7 +13,7 @@ using System.Windows;
 [assembly: AssemblyTitle("TempSweep")]
 [assembly: AssemblyProduct("TempSweep")]
 [assembly: AssemblyDescription("One-click cleanup of stale temp files and developer caches on Windows")]
-[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
 
 namespace TempSweep
 {
