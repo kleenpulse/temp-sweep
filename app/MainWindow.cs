@@ -1078,6 +1078,15 @@ namespace TempSweep
 
         // ---------------------------------------------------------------- work
 
+        // The bar is drawn before the work starts on its own thread, so the last run's numbers have to go first.
+        void Begin(int phase, long planned, bool canStop)
+        {
+            brain.Progress.CancelRequested = false;
+            brain.Progress.Start(phase);
+            Interlocked.Exchange(ref brain.Progress.PlannedBytes, planned);
+            SetBusy(true, canStop);
+        }
+
         void SetBusy(bool isBusy, bool canStop)
         {
             busy = isBusy;
@@ -1129,8 +1138,7 @@ namespace TempSweep
         async void StartLook()
         {
             if (busy) return;
-            brain.Progress.CancelRequested = false;
-            SetBusy(true, false);
+            Begin(1, 0, false);
             if (picture == null) Draw();
             int hours = KeepChoices[keep];
             Picture result = null;
@@ -1152,8 +1160,7 @@ namespace TempSweep
         {
             if (busy || picture == null) return;
             Picture current = picture;
-            brain.Progress.CancelRequested = false;
-            SetBusy(true, true);
+            Begin(1, 0, true);
             if (big == null) Draw();
             List<BigFolder> found = null;
             string error = null;
@@ -1259,10 +1266,9 @@ namespace TempSweep
             List<string> ids = TickedIds(out bytes);
             if (ids.Count == 0) return;
 
-            brain.Progress.CancelRequested = false;
             notice.Content = null;
             freeBefore = FreeBytes();
-            SetBusy(true, true);
+            Begin(current.IsStale ? 1 : 2, bytes, true);
             CleanResult result = null;
             string error = null;
             try { result = await Task.Run(() => brain.Clean(current, ids)); }

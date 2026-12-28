@@ -55,6 +55,10 @@ namespace TempSweep
         public int AlreadyClean;
         public DateTime TakenUtc;
 
+        /// <summary>Too old to delete from: Temp is scanned again first.</summary>
+        public bool IsStale { get { return DateTime.UtcNow - TakenUtc > StaleAfter; } }
+        static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(2);
+
         public Row Find(string id)
         {
             foreach (Row r in Rows) if (r.Id == id) return r;
@@ -78,7 +82,6 @@ namespace TempSweep
         const long WorthAWord = 1024L * 1024 * 1024;
         const long BigFolderBytes = 500L * 1024 * 1024;
         const int LookThreads = 4;
-        static readonly TimeSpan StaleAfter = TimeSpan.FromMinutes(2);
 
         static readonly string[] TempIds = { "temp-claude", "temp-tools", "temp-browsers", "temp-other", "temp-edited" };
         static readonly string[] TempTitles =
@@ -442,7 +445,7 @@ namespace TempSweep
             {
                 Running running = Running.Snapshot();
                 ScanResult tempScan = picture.Temp;
-                if (DateTime.UtcNow - picture.TakenUtc > StaleAfter)
+                if (picture.IsStale)
                 {
                     Progress.Start(1);
                     tempScan = temp.Scan(picture.KeepHours, running);
