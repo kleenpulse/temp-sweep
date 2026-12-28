@@ -5,9 +5,9 @@
 A small native Windows app that finds what is filling your C: drive, works out what is safe to clear,
 and clears it with one click.
 
-![The TempSweep window: a rail with the kinds of space on the left, what is ready to clear in the middle, and a bar at the foot that shows the drive before and after next to a Clean button](docs/screenshot.png)
+![The TempSweep window in use: the Developer page lists caches with a verdict each, one row opens to say why it is held back, then a click on Clean clears 55.11 GB and the bar at the foot shows the drive with 117.87 GB free](docs/demo.gif)
 
-*The window after a look at a made-up profile. The sizes are not from a real PC.*
+*The window on a made-up profile. The sizes are not from a real PC, and a real clean can take longer.*
 
 Developer tools hide their caches in places nobody opens: Bun, uv, npm, Go, Playwright, editors,
 the graphics driver. On the PC this was written for, the Temp folder alone had grown to 24 GB, and
